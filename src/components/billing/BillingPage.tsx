@@ -13,7 +13,10 @@ import {
   type Customer,
 } from "../../database/customer";
 import { updateQuotationStatus } from "../../database/quotation";
-import { recordCustomerPayment } from "../../database/customerPayment";
+import {
+  recordCustomerPayment,
+  removeInitialBillPayment,
+} from "../../database/customerPayment";
 import { formatDbUtcToLocalDate } from "../../database/dateUtils";
 import { numberToWords } from "../../utils/numberToWords";
 import logo from "../../assets/logosquaregreen.jpeg";
@@ -952,17 +955,19 @@ function BillingPage({
         });
         resultInvoiceId = result.invoiceId;
         invoiceNumber = result.invoiceNumber;
+      }
 
-        // Automatically log payment into customer ledger if customer is attached
-        if (customerId && effectivePaidAmount > 0) {
-          try {
-            const effectiveMethod =
-              paymentMethod === "Partial"
-                ? partialPaidVia || "Cash"
-                : paymentMethod === "Credit"
-                ? "Credit Settlement"
-                : paymentMethod;
+      // Automatically keep customer ledger payment in sync whenever an invoice is saved or redone
+      if (customerId) {
+        try {
+          const effectiveMethod =
+            paymentMethod === "Partial"
+              ? partialPaidVia || "Cash"
+              : paymentMethod === "Credit"
+              ? "Credit Settlement"
+              : paymentMethod;
 
+          if (effectivePaidAmount > 0) {
             await recordCustomerPayment({
               customer_id: customerId,
               invoice_id: resultInvoiceId,
@@ -972,13 +977,17 @@ function BillingPage({
               amount: effectivePaidAmount,
               payment_method: effectiveMethod,
               notes: `Payment recorded on Bill ${invoiceNumber || resultInvoiceId}`,
+              isInitialInvoicePayment: true,
             });
-          } catch (payLogErr) {
-            console.warn(
-              "Could not record payment into customer ledger:",
-              payLogErr,
-            );
+          } else {
+            // Bill has 0 paid amount (e.g. 100% Credit), remove any previous initial payment if redone
+            await removeInitialBillPayment(resultInvoiceId);
           }
+        } catch (payLogErr) {
+          console.warn(
+            "Could not sync payment into customer ledger:",
+            payLogErr,
+          );
         }
       }
 

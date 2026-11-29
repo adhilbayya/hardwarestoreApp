@@ -192,6 +192,49 @@ export async function getDatabase() {
           "INSERT OR REPLACE INTO app_settings (key, value) VALUES ('customer_payments_backfilled_v2', 'true')",
         );
       }
+
+      // Reconcile and auto-heal any desynced initial bill payments in customer_payments table
+      try {
+        // 1. Sync any initial bill payment whose amount does not match invoice.paid_amount
+        await db.execute(`
+          UPDATE customer_payments
+          SET amount = (
+            SELECT i.paid_amount
+            FROM invoices i
+            WHERE i.id = customer_payments.invoice_id
+          )
+          WHERE invoice_id IS NOT NULL
+            AND (
+              notes LIKE 'Payment recorded on Bill%'
+              OR notes LIKE 'Payment for Bill%'
+              OR notes LIKE 'Initial payment%'
+            )
+            AND invoice_id IN (
+              SELECT id FROM invoices WHERE paid_amount IS NOT NULL AND paid_amount > 0
+            )
+            AND amount != (
+              SELECT i.paid_amount
+              FROM invoices i
+              WHERE i.id = customer_payments.invoice_id
+            )
+        `);
+
+        // 2. Remove initial payment records for any invoices that have 0 or null paid_amount
+        await db.execute(`
+          DELETE FROM customer_payments
+          WHERE invoice_id IS NOT NULL
+            AND (
+              notes LIKE 'Payment recorded on Bill%'
+              OR notes LIKE 'Payment for Bill%'
+              OR notes LIKE 'Initial payment%'
+            )
+            AND invoice_id IN (
+              SELECT id FROM invoices WHERE paid_amount IS NULL OR paid_amount <= 0.001
+            )
+        `);
+      } catch (reconErr) {
+        console.warn("Could not auto-reconcile customer_payments with invoices:", reconErr);
+      }
     } catch (e) {
       console.warn("Could not ensure customer_payments table:", e);
     }

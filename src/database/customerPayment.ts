@@ -20,6 +20,7 @@ export type CreateCustomerPaymentData = {
   amount: number;
   payment_method?: string;
   notes?: string | null;
+  isInitialInvoicePayment?: boolean;
 };
 
 export type LedgerEntryType = "INVOICE" | "PAYMENT";
@@ -73,6 +74,44 @@ export async function recordCustomerPayment(
 
   if (isNaN(amount) || amount <= 0) {
     throw new Error("Payment amount must be greater than 0.");
+  }
+
+  // Handle initial invoice creation / redo sync cleanly without mutating balances twice
+  if (data.isInitialInvoicePayment && data.invoice_id) {
+    const existing = await db.select<{ id: number }[]>(
+      `
+      SELECT id FROM customer_payments
+      WHERE invoice_id = ?
+        AND (
+          notes LIKE 'Payment recorded on Bill%'
+          OR notes LIKE 'Payment for Bill%'
+          OR notes LIKE 'Initial payment%'
+        )
+      LIMIT 1
+      `,
+      [data.invoice_id],
+    );
+
+    if (existing.length > 0) {
+      await db.execute(
+        `
+        UPDATE customer_payments
+        SET amount = ?, payment_method = ?, notes = ?, payment_date = ?
+        WHERE id = ?
+        `,
+        [amount, method, notes, paymentDate, existing[0].id],
+      );
+      return existing[0].id;
+    } else {
+      const insertResult = await db.execute(
+        `
+        INSERT INTO customer_payments (customer_id, invoice_id, payment_date, amount, payment_method, notes)
+        VALUES (?, ?, ?, ?, ?, ?)
+        `,
+        [data.customer_id, data.invoice_id, paymentDate, amount, method, notes],
+      );
+      return insertResult.lastInsertId as number;
+    }
   }
 
   // 1. Insert into customer_payments
@@ -175,6 +214,25 @@ export async function recordCustomerPayment(
 }
 
 /**
+ * Delete any initial bill payment for an invoice (e.g. when redone to 100% Credit or cancelled)
+ */
+export async function removeInitialBillPayment(invoiceId: number): Promise<void> {
+  const db = await getDatabase();
+  await db.execute(
+    `
+    DELETE FROM customer_payments
+    WHERE invoice_id = ?
+      AND (
+        notes LIKE 'Payment recorded on Bill%'
+        OR notes LIKE 'Payment for Bill%'
+        OR notes LIKE 'Initial payment%'
+      )
+    `,
+    [invoiceId],
+  );
+}
+
+/**
  * Fetch all payments recorded for a customer.
  */
 export async function getCustomerPayments(
@@ -253,6 +311,10 @@ export async function getCustomerLedger(
   // 3. Fetch item summaries for all invoices of this customer
   const invoiceIds = invoices.map((inv) => inv.id);
   const itemsSummaryMap = new Map<number, string>();
+  const invoiceMap = new Map<number, (typeof invoices)[0]>();
+  for (const inv of invoices) {
+    invoiceMap.set(inv.id, inv);
+  }
 
   if (invoiceIds.length > 0) {
     // Chunk queries if there are very many invoices
@@ -380,7 +442,25 @@ export async function getCustomerLedger(
         notes: evt.invoice.notes,
       });
     } else if (evt.type === "PAYMENT" && evt.payment) {
-      const paid = Number(evt.payment.amount);
+      let paid = Number(evt.payment.amount);
+
+      // Auto-reconcile check: For initial bill payments, strictly align with the invoice's true paid_amount
+      const isInitialBillPayment =
+        evt.payment.invoice_id &&
+        (evt.payment.notes?.includes("Payment recorded on Bill") ||
+          evt.payment.notes?.includes("Payment for Bill") ||
+          evt.payment.notes?.includes("Initial payment"));
+
+      if (isInitialBillPayment && evt.payment.invoice_id) {
+        const linkedInv = invoiceMap.get(evt.payment.invoice_id);
+        if (linkedInv && linkedInv.paid_amount !== null && linkedInv.paid_amount !== undefined) {
+          paid = Number(linkedInv.paid_amount);
+        }
+      }
+
+      // If initial payment was 0 or voided, skip rendering phantom payment
+      if (paid <= 0) continue;
+
       totalPaidAllTime += paid;
       currentRunningBalance -= paid;
 
